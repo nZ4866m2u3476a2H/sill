@@ -1,0 +1,150 @@
+name: Build Sill Custom Unsigned IPA
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**', 'site/**', 'design/screenshots/**', 'LICENSE']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: build-unsigned-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ipa:
+    name: Test and build Sill Custom unsigned IPA
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode 27.1 for iOSClient
+        uses: ./.github/actions/select-xcode
+        with:
+          version: '27.1'
+          allow-beta: 'true'
+
+      - name: Print Xcode and iOS SDK versions
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks | grep -E 'iphoneos|iphonesimulator' || true
+
+      - name: Run pure layout and protocol checks
+        run: |
+          Tests/checks/repo-rules/run.sh
+          Tests/checks/custom-layout/run.sh
+          Tests/checks/duo/run.sh
+          Tests/checks/full-screen/run.sh
+          Tests/checks/key-strokes/run.sh
+
+      - name: Verify Debug iOS simulator build
+        run: |
+          xcodebuild -project iOSClient/Sill.xcodeproj -scheme Sill \
+            -destination 'generic/platform=iOS Simulator' \
+            -configuration Debug \
+            -derivedDataPath "$RUNNER_TEMP/DerivedDataDebug" \
+            CODE_SIGNING_ALLOWED=NO ARCHS=arm64 build
+
+      - name: Archive unsigned Release iOS app
+        run: |
+          xcodebuild archive \
+            -project iOSClient/Sill.xcodeproj \
+            -scheme Sill \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            -archivePath "$RUNNER_TEMP/SillCustom.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package and inspect unsigned IPA
+        id: package
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apps_dir="$RUNNER_TEMP/SillCustom.xcarchive/Products/Applications"
+          apps=("$apps_dir"/*.app)
+          if [ "${#apps[@]}" -ne 1 ] || [ ! -d "${apps[0]}" ]; then
+            echo "::error::Expected exactly 1 .app bundle under $apps_dir, found ${#apps[@]}"
+            exit 1
+          fi
+          app_path="${apps[0]}"
+          app_name="$(basename "$app_path")"
+          echo "Found app bundle: $app_name"
+
+          stage="$RUNNER_TEMP/ipa-stage"
+          out_dir="$RUNNER_TEMP/ipa-out"
+          rm -rf "$stage" "$out_dir"
+          mkdir -p "$stage/Payload" "$out_dir"
+          ditto "$app_path" "$stage/Payload/$app_name"
+
+          sha_short="$(git rev-parse --short=8 HEAD)"
+          ipa_name="Sill-Custom-${sha_short}-unsigned.ipa"
+          ipa_path="$out_dir/$ipa_name"
+          (cd "$stage" && zip -qry "$ipa_path" Payload)
+
+          # Inspect the packaged IPA
+          verify_dir="$RUNNER_TEMP/ipa-verify"
+          rm -rf "$verify_dir"
+          mkdir -p "$verify_dir"
+          unzip -q "$ipa_path" -d "$verify_dir"
+          plist="$verify_dir/Payload/$app_name/Info.plist"
+          display_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$plist")"
+          bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")"
+          url_scheme="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "$plist")"
+          bonjour="$(/usr/libexec/PlistBuddy -c 'Print :NSBonjourServices' "$plist")"
+          exec_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")"
+          exec_path="$verify_dir/Payload/$app_name/$exec_name"
+
+          echo "Display Name : $display_name"
+          echo "Bundle ID    : $bundle_id"
+          echo "URL Scheme   : $url_scheme"
+          echo "Executable   : $exec_name"
+          file "$exec_path"
+          xcrun vtool -show-build "$exec_path"
+
+          test "$display_name" = "Sill Custom"
+          test "$bundle_id" = "io.github.nz4866m2u3476a2h.sillcustom"
+          test "$url_scheme" = "sillcustom"
+          grep -Fq '_sill._tcp' <<< "$bonjour"
+          lipo -archs "$exec_path" | grep -Fq "arm64"
+          xcrun vtool -show-build "$exec_path" | grep -Eq 'platform (IOS|2)\b'
+          if codesign -d "$exec_path" >/dev/null 2>&1; then
+            echo "::error::Expected unsigned binary, but codesign signature was found"
+            exit 1
+          fi
+          test ! -f "$verify_dir/Payload/$app_name/embedded.mobileprovision"
+
+          (cd "$out_dir" && shasum -a 256 "$ipa_name" > "${ipa_name}.sha256")
+          cat "${ipa_path}.sha256"
+
+          {
+            echo "## Sill Custom Unsigned IPA"
+            echo "- Commit: \`$(git rev-parse HEAD)\`"
+            echo "- Artifact: \`$ipa_name\`"
+            echo "- Display Name: \`$display_name\`"
+            echo "- Bundle ID: \`$bundle_id\`"
+            echo "- URL Scheme: \`$url_scheme\`"
+            echo "- SHA-256: \`$(awk '{print $1}' "${ipa_path}.sha256")\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "out_dir=$out_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: Sill-Custom-unsigned-ipa
+          path: ${{ steps.package.outputs.out_dir }}
+          retention-days: 14
+          if-no-files-found: error

@@ -1,6 +1,10 @@
 import SwiftUI
 import StreamProtocol
 
+// Modified for Sill Custom (unofficial fork of Saffsanity/sill, Apache 2.0):
+// Added iPad portrait divider drag resizing with persisted trackpad height, verticalSpan preservation,
+// deferred viewport notifications during drag, and exposed KeyRow auxiliary bar modes.
+
 // MARK: - Keys
 
 /// The USB HID usages the portrait key row sends, plus the small character table a latched
@@ -197,6 +201,16 @@ struct PortraitStreamScreen: View {
     var chromeTransition: AnyTransition = .identity
     /// The hidden picture's Show Controls (HiddenPictureElement).
     var showChrome: () -> Void = {}
+    /// Sill Custom: whether the unified auxiliary key bar above the software keyboard is currently shown.
+    var auxKeyBarShown: Bool = false
+    /// Sill Custom: notifies StreamScreen when the portrait divider drag starts/ends so Mac viewport updates fire once at commit.
+    var onResizeStateChange: (_ active: Bool, _ committed: Bool) -> Void = { _, _ in }
+
+    /// Sill Custom: persisted desired trackpad height in points (`0` = unset / standard 50/50 split).
+    @AppStorage(CustomLayoutPolicy.trackpadHeightKey) private var storedTrackpadHeight: Double = 0
+    @State private var dragStartTrackpadHeight: CGFloat? = nil
+    @State private var dragDeltaY: CGFloat = 0
+    @GestureState private var isDividerGestureActive = false
 
     private var streamShape: RoundedRectangle { RoundedRectangle(cornerRadius: hidden ? 0 : 12, style: .continuous) }
     /// The Duo's fold across this screen (StreamScreen, iOS 27.1): where the halves split.
@@ -233,16 +247,31 @@ struct PortraitStreamScreen: View {
     private func halves(_ size: CGSize, origin: CGPoint) -> some View {
         // At the middle, as before; on the Duo (iOS 27.1) at the fold's real band half-folded, and
         // open flat at the picture's own shape (docs/iphone-duo-plan.md, (b1) and (b2)).
-        let split = DuoPosture.portraitSplit(size, duoFold, aspect: client.duoPaneAspect(textScale: textScale),
-                                             controls: metrics.controlsHeight)
+        // Sill Custom: on iPad upright halves (`.inferred`), apply the user's persisted / dragged trackpad height.
+        let canResize = CustomLayoutPolicy.appliesPortraitResize(isPhoneArrangement: DuoLayout.phoneArrangement,
+                                                                 isPhoneMetrics: metrics.phone,
+                                                                 fold: duoFold)
+        let resolved = canResize
+            ? CustomLayoutPolicy.resolvePortraitSplit(screenHeight: size.height,
+                                                      controlsHeight: metrics.controlsHeight,
+                                                      storedTrackpadHeight: CGFloat(storedTrackpadHeight),
+                                                      dragStartTrackpadHeight: preview ? nil : dragStartTrackpadHeight,
+                                                      dragDeltaY: preview ? 0 : dragDeltaY)
+            : nil
+        let split = resolved.map { DuoPosture.PortraitSplit(picture: $0.picture, controls: $0.controls) }
+            ?? DuoPosture.portraitSplit(size, duoFold, aspect: client.duoPaneAspect(textScale: textScale),
+                                        controls: metrics.controlsHeight)
         let half = split.picture
         // The inner display upright with the person's software keyboard over the key row: the key row alone
         // above the keyboard's glass, or for a keyboard that leaves it no room (or whose glass Sill cannot
         // know) the Keyboard toggle on the picture's corner (#215).
         let standIn = keyboardStandIn(size, origin: origin, split: split)
-        // What the picture's input view carries of the key row's modifiers: nothing while no key row is on
-        // screen to show them (full screen; the toggle, or nothing yet, in the row's place), #268.
-        let keys = ModifierLock.keyRowOnScreen(upright: true, controlsHidden: hidden, rowDisplaced: standIn.map { $0.row == nil } ?? false)
+        // What the picture's input view carries of the key row's modifiers: active while either the portrait
+        // key row or the unified auxiliary key bar above the keyboard is visible.
+        let upstreamKeys = ModifierLock.keyRowOnScreen(upright: true, controlsHidden: hidden,
+                                                       rowDisplaced: standIn.map { $0.row == nil } ?? false)
+        let keys = CustomLayoutPolicy.effectiveKeyRowOnScreen(upstreamKeyRowOnScreen: upstreamKeys,
+                                                              auxKeyBarShown: auxKeyBarShown)
         return ZStack(alignment: .topLeading) {
             // The swipe in's preview draws the controls with the black they sit on and nothing of the picture's
             // place (RevealCut.halves): the black only behind the controls' block, its top margin included.
@@ -264,13 +293,18 @@ struct PortraitStreamScreen: View {
                 // touch and VoiceOver, and come back as they were with the keyboard. Hidden from VoiceOver
                 // only then: on an iPad, an iPhone and with the keyboard down the controls are exactly main's.
                 if !hidden {
-                    controls(width: size.width, hidden: standIn != nil)
+                    controls(width: size.width, hidden: standIn != nil || auxKeyBarShown, verticalSpan: resolved?.verticalSpan)
                         .opacity(standIn == nil ? 1 : 0)
                         .allowsHitTesting(standIn == nil)
                         .accessibilityHidden(while: standIn != nil)
                         .frame(height: size.height - split.controls)
                         .transition(chromeTransition)
                 }
+            }
+
+            if canResize, !hidden, !preview, standIn == nil, !auxKeyBarShown, !drawerOpen,
+               CustomLayoutPolicy.canAdjustTrackpad(screenHeight: size.height, controlsHeight: metrics.controlsHeight) {
+                portraitDividerHandle(size: size, splitY: split.controls, currentTrackpadHeight: resolved?.trackpad ?? 0)
             }
 
             if let row = standIn?.row {
@@ -293,16 +327,35 @@ struct PortraitStreamScreen: View {
             // open closes the drawer instead of clicking the Mac. It covers both halves. Never in the swipe
             // in's preview (nothing is open while the controls are hidden; nor is the picture's place drawn).
             if drawerOpen, !preview {
+                let belowTop = split.controls + metrics.padTop + metrics.barHeight + 8
+                let roomBelow = size.height - belowTop - metrics.padBottom
+                let openUpward = canResize && roomBelow < 260 && split.controls > 240
                 dim
 
                 drawer
                     .frame(width: min(380, size.width - 44))
                     .frame(maxHeight: .infinity)
                     .padding(.leading, 22)
-                    // Hangs from just under the window bar, so the button that opened it stays visible.
-                    .padding(.top, split.controls + metrics.padTop + metrics.barHeight + 8)
-                    .padding(.bottom, metrics.padBottom)
+                    // Hangs from just under the window bar when there is room, or opens upward over the
+                    // picture pane when the user shrank the trackpad low enough that the lower area is tight.
+                    .padding(.top, openUpward ? 12 : belowTop)
+                    .padding(.bottom, openUpward ? max(metrics.padBottom, size.height - split.controls + 8) : metrics.padBottom)
                     .transition(.opacity)
+            }
+        }
+        .coordinateSpace(name: "SillPortraitHalves")
+        .onChange(of: isDividerGestureActive) { _, active in
+            if !active, dragStartTrackpadHeight != nil {
+                dragStartTrackpadHeight = nil
+                dragDeltaY = 0
+                onResizeStateChange(false, false)
+            }
+        }
+        .onDisappear {
+            if !preview, dragStartTrackpadHeight != nil {
+                dragStartTrackpadHeight = nil
+                dragDeltaY = 0
+                onResizeStateChange(false, false)
             }
         }
         // The laptop pose with the person's keyboard up: KeyboardFrameMonitor reads where its glass is after
@@ -408,12 +461,76 @@ struct PortraitStreamScreen: View {
     }
     #endif
 
+    /// Sill Custom: centered pill handle on the seam between the picture pane and lower controls.
+    /// Drawn as a sibling after VStack so touches reliably reach it over the UIKit InputOverlay.
+    private func portraitDividerHandle(size: CGSize, splitY: CGFloat, currentTrackpadHeight: CGFloat) -> some View {
+        let hitW = min(CustomLayoutPolicy.dividerHitWidth, max(64, size.width - 2 * CustomLayoutPolicy.leftEdgeClearance))
+        let hitH = CustomLayoutPolicy.dividerHitHeight
+        let handleY = min(max(splitY, hitH / 2), max(hitH / 2, size.height - hitH / 2))
+        let active = dragStartTrackpadHeight != nil
+        let handleRect = CGRect(x: ((size.width - hitW) / 2).rounded(),
+                                y: (handleY - hitH / 2).rounded(),
+                                width: hitW, height: hitH)
+        return ZStack {
+            Capsule()
+                .fill(active ? Palette.accent : Color.white.opacity(0.36))
+                .frame(width: 52, height: 5)
+        }
+        .frame(width: hitW, height: hitH)
+        .contentShape(Rectangle())
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 4, coordinateSpace: .named("SillPortraitHalves"))
+                .updating($isDividerGestureActive) { _, state, _ in state = true }
+                .onChanged { value in
+                    if dragStartTrackpadHeight == nil {
+                        dragStartTrackpadHeight = currentTrackpadHeight
+                        onResizeStateChange(true, false)
+                    }
+                    dragDeltaY = value.translation.height
+                }
+                .onEnded { value in
+                    let start = dragStartTrackpadHeight ?? currentTrackpadHeight
+                    let committed = CustomLayoutPolicy.committedTrackpadHeight(
+                        screenHeight: size.height,
+                        controlsHeight: metrics.controlsHeight,
+                        dragStartTrackpadHeight: start,
+                        dragDeltaY: value.translation.height
+                    )
+                    storedTrackpadHeight = Double(committed)
+                    dragStartTrackpadHeight = nil
+                    dragDeltaY = 0
+                    onResizeStateChange(false, true)
+                }
+        )
+        .onTapGesture(count: 2) {
+            guard dragStartTrackpadHeight == nil else { return }
+            storedTrackpadHeight = 0
+            onResizeStateChange(false, true)
+        }
+        .accessibilityElement()
+        .accessibilityLabel("Trackpad height")
+        .accessibilityValue("\(Int(currentTrackpadHeight.rounded())) points")
+        .accessibilityHint("Drag up or down to resize the trackpad. Double-tap to reset.")
+        .accessibilityAdjustableAction { direction in
+            let delta: CGFloat = direction == .increment ? -24 : 24
+            let committed = CustomLayoutPolicy.committedTrackpadHeight(
+                screenHeight: size.height,
+                controlsHeight: metrics.controlsHeight,
+                dragStartTrackpadHeight: currentTrackpadHeight,
+                dragDeltaY: delta
+            )
+            storedTrackpadHeight = Double(committed)
+            onResizeStateChange(false, true)
+        }
+        .placed(handleRect, in: size)
+    }
+
     /// `hidden`: the key row alone or the toggle above the software keyboard stands in for them (#215).
-    private func controls(width: CGFloat, hidden: Bool = false) -> some View {
+    private func controls(width: CGFloat, hidden: Bool = false, verticalSpan: CGFloat? = nil) -> some View {
         VStack(spacing: metrics.rowGap) {
             windowBar(width: width - 2 * metrics.padSide)
             keyRow(.full, hidden: hidden)
-            trackpad(verticalSpan: nil)
+            trackpad(verticalSpan: verticalSpan)
         }
         .padding(.top, metrics.padTop)
         .padding(.horizontal, metrics.padSide)
@@ -1035,8 +1152,8 @@ private enum Key {
 /// a typed space into ⌘Space). Escape, tab and the arrows are down on the
 /// Mac while a finger holds them, so the Mac repeats them (HeldCap, #162), but for the phone's at the
 /// accessibility text sizes, whose long press shows the cap large (`capsHold`).
-private struct KeyRow: View {
-    enum Keys { case full, phone }
+struct KeyRow: View {
+    enum Keys { case full, phone, fullAux, compactAux }
 
     let metrics: PortraitMetrics
     let keys: Keys
@@ -1094,6 +1211,8 @@ private struct KeyRow: View {
         // Spotlight, which a phone has elsewhere.
         case .phone: return Array(Self.all.prefix(PhoneKeyRow.capCount(arrowKeys: arrowKeys)))
         case .full: return showSpotlight ? Self.all : Self.all.filter { if case .spotlight = $0 { return false } else { return true } }
+        case .fullAux: return Self.all.filter { if case .spotlight = $0 { return false } else { return true } }
+        case .compactAux: return Array(Self.all.prefix(6)) + [.keyboard]
         }
     }
 

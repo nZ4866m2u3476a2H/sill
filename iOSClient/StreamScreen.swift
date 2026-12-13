@@ -2,6 +2,10 @@ import SwiftUI
 import Combine
 import StreamProtocol
 
+// Modified for Sill Custom (unofficial fork of Saffsanity/sill, Apache 2.0):
+// Added full-screen floating keyboard toggle, unified auxiliary key bar above docked software keyboard,
+// idempotent full-screen keyboard restoration, and deferred Mac viewport send during portrait divider drag.
+
 // MARK: - Palette
 
 extension Color {
@@ -326,6 +330,17 @@ struct StreamScreen: View {
     @Environment(\.harnessSafeArea) private var harnessSafeArea
     /// The person's own software keyboard was up when the interface hid: it comes back with the interface.
     @State private var keyboardBeforeHide = false
+    /// Sill Custom: true once the user opened or closed the keyboard during full screen (prevents exit inversion).
+    @State private var fullScreenKeyboardTouched = false
+    /// Sill Custom: true while dragging the iPad portrait divider so Mac viewport sends wait until release.
+    @State private var resizingPortraitSplit = false
+    /// Sill Custom: observed keyboard frame and hardware keyboard attachment for full-screen / portrait overlap controls.
+    @ObservedObject private var keyboardFrame = KeyboardFrameMonitor.shared
+    @ObservedObject private var hardwareKeyboard = HardwareKeyboardMonitor.shared
+    @AppStorage(CustomLayoutPolicy.trackpadHeightKey) private var storedTrackpadHeight: Double = 0
+    @AppStorage(CustomLayoutPolicy.buttonXRatioKey) private var fsButtonXRatio: Double = CustomLayoutPolicy.defaultButtonXRatio
+    @AppStorage(CustomLayoutPolicy.buttonYRatioKey) private var fsButtonYRatio: Double = CustomLayoutPolicy.defaultButtonYRatio
+    @GestureState private var fsButtonDragOffset: CGSize = .zero
     /// The hint over the hidden picture (FullScreenHint), the first few times, and its fade.
     @State private var hintShown = false
     @State private var hintFade: Task<Void, Never>? = nil
@@ -431,9 +446,69 @@ struct StreamScreen: View {
             let hiddenRoom = FullScreenPolicy.hiddenRoom(reader: geo.size, readerInsets: Self.insets(geo.safeAreaInsets), insets: insets,
                                                          choice: Self.roomChoice, topIsStatusBar: !DuoLayout.phoneArrangement,
                                                          foldTop: posture.info(in: geo.size).horizontalBand?.minY)
+            let screenOrigin = geo.frame(in: .global).origin
+            let isPortraitHalves = (duo == .innerPortrait) || (duo == .outerPortrait && !DuoLayout.phoneArrangement)
+            let portraitMetrics: PortraitMetrics = (duo == .innerPortrait) ? .regular : .compact
+            let foldInfo = posture.info(in: geo.size)
+            let portraitCanResize = isPortraitHalves && CustomLayoutPolicy.appliesPortraitResize(
+                isPhoneArrangement: DuoLayout.phoneArrangement, isPhoneMetrics: false, fold: foldInfo)
+            let portraitResolved = portraitCanResize
+                ? CustomLayoutPolicy.resolvePortraitSplit(screenHeight: geo.size.height,
+                                                          controlsHeight: portraitMetrics.controlsHeight,
+                                                          storedTrackpadHeight: CGFloat(storedTrackpadHeight))
+                : nil
+            let portraitControlsTop = portraitResolved?.controls
+                ?? DuoPosture.portraitSplit(geo.size, foldInfo, aspect: client.duoPaneAspect(textScale: textScale),
+                                            controls: portraitMetrics.controlsHeight).controls
+            let portraitKeyRowBottomY: CGFloat? = isPortraitHalves
+                ? (portraitControlsTop + portraitMetrics.padTop + portraitMetrics.barHeight + portraitMetrics.rowGap + portraitMetrics.keyBlockHeight)
+                : nil
+            let kbWindowFrame = keyboardFrame.windowFrame ?? keyboardFrame.frame
+            let kbLocalFrame = kbWindowFrame.map { $0.offsetBy(dx: -screenOrigin.x, dy: -screenOrigin.y) }
+            let customKeyboardUI = CustomLayoutPolicy.appliesCustomKeyboardUI(
+                isPhoneArrangement: DuoLayout.phoneArrangement, fold: foldInfo)
+            let auxBarPlacement = CustomLayoutPolicy.auxKeyBarPlacement(
+                isPhoneArrangement: DuoLayout.phoneArrangement,
+                fold: foldInfo,
+                chromeHidden: hidden,
+                isPortraitHalves: isPortraitHalves,
+                keyboardShown: keyboardShown,
+                hardwareKeyboardAttached: hardwareKeyboard.attached,
+                overlayShown: overlayShown,
+                tourActive: tour != nil,
+                settingsOpen: settingsOpen,
+                revealActive: reveal != nil,
+                screenSize: geo.size,
+                screenWindowOrigin: screenOrigin,
+                keyboardWindowFrame: kbWindowFrame,
+                portraitKeyRowBottomY: portraitKeyRowBottomY)
+            let auxBarShown = auxBarPlacement != nil
+            let showFloatingKeyboard = CustomLayoutPolicy.showsFloatingKeyboardButton(
+                isPhoneArrangement: DuoLayout.phoneArrangement,
+                fold: foldInfo,
+                chromeHidden: hidden,
+                keyboardShown: keyboardShown,
+                hardwareKeyboardAttached: hardwareKeyboard.attached,
+                overlayShown: overlayShown,
+                tourActive: tour != nil,
+                settingsOpen: settingsOpen,
+                revealActive: reveal != nil)
+            let showDismissFallback = CustomLayoutPolicy.showsKeyboardDismissFallback(
+                isPhoneArrangement: DuoLayout.phoneArrangement,
+                fold: foldInfo,
+                chromeHidden: hidden,
+                keyboardShown: keyboardShown,
+                hardwareKeyboardAttached: hardwareKeyboard.attached,
+                overlayShown: overlayShown,
+                tourActive: tour != nil,
+                settingsOpen: settingsOpen,
+                revealActive: reveal != nil,
+                auxBarShown: auxBarShown)
+            let deferBottomGesture = !hidden && portraitResolved?.isCustomized == true
             ZStack {
                 Group {
-                    layouts(duo, size: geo.size, posture: posture, largerKeyboard: largerKeyboard, hidden: hidden, room: room)
+                    layouts(duo, size: geo.size, posture: posture, largerKeyboard: largerKeyboard, hidden: hidden, room: room,
+                            auxKeyBarShown: auxBarShown)
                 }
                 // Under the pairing overlay, the tour and Settings nothing takes a touch: not the bar, and
                 // not the stream's UIKit input view (nor, so, the Pencil, a hover or a key).
@@ -464,6 +539,20 @@ struct StreamScreen: View {
                         .padding(.trailing, 18)
                         .frame(width: geo.size.width, alignment: .leading)
                         .position(x: geo.size.width / 2, y: room.midY)
+                        .transition(.opacity)
+                }
+                // Sill Custom: unified auxiliary key bar above docked software keyboard (full screen or portrait overlap),
+                // drawn as a sibling after layouts so touches reliably reach it over the UIKit input view.
+                if let aux = auxBarPlacement {
+                    fullScreenAuxKeyBar(aux, screenSize: geo.size)
+                        .transition(.opacity)
+                }
+                // Sill Custom: draggable floating keyboard button in full screen (hidden while keyboard or hardware keyboard is active).
+                if showFloatingKeyboard {
+                    floatingKeyboardControl(size: geo.size, insets: insets, dismissMode: false, keyboardLocalFrame: nil)
+                        .transition(.opacity)
+                } else if showDismissFallback {
+                    floatingKeyboardControl(size: geo.size, insets: insets, dismissMode: true, keyboardLocalFrame: kbLocalFrame)
                         .transition(.opacity)
                 }
                 // Files and photos (FileChip, docs/files-plan.md §10): the clipboard chip's place and rules,
@@ -552,6 +641,25 @@ struct StreamScreen: View {
                 }
             }
             .coordinateSpace(.named(TourSpace.name))
+            .onChange(of: auxBarShown) { _, shown in
+                guard !shown else { return }
+                latched = []
+                locked = []
+            }
+            .onChange(of: keyboardShown) { _, shown in
+                guard customKeyboardUI else { return }
+                if chrome != .shown, shown { fullScreenKeyboardTouched = true }
+                if !shown, chrome != .shown {
+                    latched = []
+                    locked = []
+                }
+            }
+            .onChange(of: layout) { _, now in
+                if now != .portrait, resizingPortraitSplit { resizingPortraitSplit = false }
+            }
+            .onChange(of: chrome) { _, level in
+                if level != .shown, resizingPortraitSplit { resizingPortraitSplit = false }
+            }
             .onPreferenceChange(TourTargetsKey.self) { tourTargets = $0 }
             .onPreferenceChange(KeyboardToggleFrameKey.self) { keyboardToggleFrame = $0 }
             .onChange(of: layout, initial: true) { _, now in layoutChanged(to: now) }
@@ -574,7 +682,7 @@ struct StreamScreen: View {
             // display gives the picture the status bar's strip in every pose.
             .duoFold(posture, size: geo.size, screen: "stream screen")
             .duoStatusBar(posture, size: geo.size)
-            .modifier(FullScreenSystem(hidden: hidden))
+            .modifier(FullScreenSystem(hidden: hidden, deferBottom: deferBottomGesture))
             .environment(\.largerPictureOffered, offersLarger)
             // Whether the Mac takes a pinch, for every trackpad on this screen (TrackpadView: Pinch's Zoom on ‹Mac›).
             .environment(\.macTakesPinch, PinchRouting.macTakes(client.hostPinch))
@@ -602,7 +710,11 @@ struct StreamScreen: View {
         }
         .onChange(of: scenePhase) { _, phase in
             // A gesture cut short by a scene change never ends: put the transient UI away.
-            if phase != .active { scaleOpen = false; windowMenu = nil }
+            if phase != .active {
+                scaleOpen = false
+                windowMenu = nil
+                resizingPortraitSplit = false
+            }
         }
         // One thing open at a time: the Aa ruler and a thumbnail's traffic lights put Settings away (both are
         // under the pane while it shows). (Opening Settings closes them, the drawer and the keyboard.)
@@ -653,9 +765,14 @@ struct StreamScreen: View {
         .onReceive(HardwareKeyboardMonitor.shared.$attached) { overlay.update(attached: $0) }
         .onChange(of: keyboardTakers, initial: true) { _, takers in overlay.update(takers: takers) }
         // Rotation animates, and a Mac window resize restarts the stream, so let the size settle.
-        .onChange(of: panelSize) { _, _ in sendViewport(after: 0.25) }
+        // Sill Custom: suppress mid-drag sends while resizing the portrait divider; commit sends once on release.
+        .onChange(of: panelSize) { _, _ in
+            if !resizingPortraitSplit { sendViewport(after: 0.25) }
+        }
         // The room with the controls hidden (a turn, a fold, a resized window): the Mac tells a turn from a tap by it.
-        .onChange(of: hiddenRoomSize) { _, _ in sendViewport(after: 0.25) }
+        .onChange(of: hiddenRoomSize) { _, _ in
+            if !resizingPortraitSplit { sendViewport(after: 0.25) }
+        }
         // Same wait for Aa: cycling from Off to 0.8× passes three sizes nobody wants the Mac to try.
         .onChange(of: textScale) { _, _ in sendViewport(after: 0.25) }
         // Hold to Lock Modifiers turned off (Settings): every lock on the key row is let go, as a tap on its
@@ -773,12 +890,16 @@ struct StreamScreen: View {
     /// panel has been measured, or while disconnected.
     private func sendViewport(after delay: Double = 0) {
         pendingViewport?.cancel()
+        guard !resizingPortraitSplit else {
+            pendingViewport = nil
+            return
+        }
         pendingViewport = Task { @MainActor in
             if delay > 0 {
                 try? await Task.sleep(for: .seconds(delay))
                 if Task.isCancelled { return }
             }
-            guard client.connected, panelSize.width > 0, panelSize.height > 0 else { return }
+            guard !resizingPortraitSplit, client.connected, panelSize.width > 0, panelSize.height > 0 else { return }
             let fps = StreamClient.wantedFPS(remote: client.awayCapsFrameRate)
             // The room with the controls hidden (phase 2b): none before the screen has measured one.
             let room = hiddenRoomSize.width > 0 && hiddenRoomSize.height > 0
@@ -1376,7 +1497,8 @@ struct StreamScreen: View {
             return
         }
         keyboardBeforeHide = keyboardWasUp ?? keyboardShown
-        if keyboardShown { overlay.toggleKeyboard() }
+        fullScreenKeyboardTouched = false
+        if keyboardShown { overlay.setKeyboard(shown: false) }
         chromeSlides = true
         reveal = nil
         withAnimation(chromeMotion) { chrome = chrome.afterHide }
@@ -1405,8 +1527,13 @@ struct StreamScreen: View {
             hintShown = false
         }
         applyShakeToUndo()
-        if keyboardBeforeHide { overlay.setKeyboard(shown: true) }
+        if CustomLayoutPolicy.shouldRestoreKeyboardOnShowChrome(keyboardBeforeHide: keyboardBeforeHide,
+                                                                touchedDuringFullScreen: fullScreenKeyboardTouched,
+                                                                keyboardCurrentlyShown: keyboardShown) {
+            overlay.setKeyboard(shown: true)
+        }
         keyboardBeforeHide = false
+        fullScreenKeyboardTouched = false
         if person { client.noteAction() }
         if voiceOverEnabled { UIAccessibility.post(notification: .screenChanged, argument: FullScreenPolicy.Copy.shownAnnouncement) }
         #if DEBUG
@@ -1511,19 +1638,19 @@ struct StreamScreen: View {
     /// The layout for a screen of `size`: the real one, or (`preview`) the swipe in's picture of it.
     @ViewBuilder
     private func layouts(_ duo: DuoLayout, size: CGSize, posture: DuoPosture, largerKeyboard: CGFloat?, hidden: Bool,
-                         room: CGRect, preview: Bool = false) -> some View {
+                         room: CGRect, preview: Bool = false, auxKeyBarShown: Bool = false) -> some View {
         switch duo {
         case .innerLandscape:
             landscape(bar: .regular, width: size.width, fold: posture.info(in: size), screen: size, hidden: hidden,
-                      room: room, preview: preview)
+                      room: room, preview: preview, auxKeyBarShown: auxKeyBarShown)
         case .outerLandscape:
             landscape(bar: .compact, width: size.width, fold: posture.info(in: size), screen: size, hidden: hidden,
-                      room: room, preview: preview)
+                      room: room, preview: preview, auxKeyBarShown: auxKeyBarShown)
         case .innerPortrait:
-            portrait(metrics: .regular, hidden: hidden, room: room, preview: preview)
+            portrait(metrics: .regular, hidden: hidden, room: room, preview: preview, auxKeyBarShown: auxKeyBarShown)
         case .outerPortrait:
             portrait(metrics: DuoLayout.phoneArrangement ? .phone : .compact, largerKeyboard: largerKeyboard,
-                     hidden: hidden, room: room, preview: preview)
+                     hidden: hidden, room: room, preview: preview, auxKeyBarShown: auxKeyBarShown)
         }
     }
 
@@ -1925,7 +2052,7 @@ struct StreamScreen: View {
     /// `preview`: the swipe in's picture of the shown layout: the bar alone, which carries its own background;
     /// nothing under it, the picture's place (RevealCut.landscape), is drawn.
     private func landscape(bar plain: BarMetrics, width: CGFloat, fold: FoldInfo, screen: CGSize, hidden: Bool = false,
-                           room: CGRect = .zero, preview: Bool = false) -> some View {
+                           room: CGRect = .zero, preview: Bool = false, auxKeyBarShown: Bool = false) -> some View {
         // The book pose (docs/iphone-duo-plan.md, (a)): nothing on the fold's band; elsewhere as before.
         let (bar, stripWidth) = plain.clearing(fold, width: width)
         return VStack(spacing: 0) {
@@ -1943,14 +2070,14 @@ struct StreamScreen: View {
                        menusOpened: menusOpened, menusClosed: menusClosed)
                     .transition(chromeTransition)
             }
-            contentArea(screen: screen, hidden: hidden, room: room, preview: preview)
+            contentArea(screen: screen, hidden: hidden, room: room, preview: preview, auxKeyBarShown: auxKeyBarShown)
         }
     }
 
     /// `largerKeyboard`: Larger Picture's keyboard on a phone (see `body`), nil otherwise. `hidden`, `room`,
     /// `preview`: full screen's, as `landscape`'s.
     private func portrait(metrics: PortraitMetrics, largerKeyboard: CGFloat? = nil, hidden: Bool = false,
-                          room: CGRect = .zero, preview: Bool = false) -> some View {
+                          room: CGRect = .zero, preview: Bool = false, auxKeyBarShown: Bool = false) -> some View {
         PortraitStreamScreen(client: client, metrics: metrics, drawerOpen: $drawerOpen,
                              keyboardShown: $keyboardShown,
                              textScale: $textScale, scaleOpen: $scaleOpen, windowMenu: $windowMenu,
@@ -1965,7 +2092,127 @@ struct StreamScreen: View {
                              zoom: zoom,
                              hidden: hidden, room: room, preview: preview,
                              chromeTransition: chromeTransition,
-                             showChrome: { showChrome(by: "an assistive technology") })
+                             showChrome: { showChrome(by: "an assistive technology") },
+                             auxKeyBarShown: auxKeyBarShown,
+                             onResizeStateChange: { active, committed in
+                                 guard !preview else { return }
+                                 handlePortraitResizeState(active, committed: committed)
+                             })
+    }
+
+    /// Sill Custom: pauses viewport sends during portrait divider drag and sends once on commit.
+    private func handlePortraitResizeState(_ active: Bool, committed: Bool) {
+        if active {
+            resizingPortraitSplit = true
+            pendingViewport?.cancel()
+            pendingViewport = nil
+        } else {
+            resizingPortraitSplit = false
+            if committed { sendViewport(after: 0.08) }
+        }
+    }
+
+    /// Sill Custom: slim auxiliary key row positioned immediately above the docked software keyboard.
+    private func fullScreenAuxKeyBar(_ placement: CustomLayoutPolicy.AuxKeyBarPlacement, screenSize: CGSize) -> some View {
+        let barMetrics = PortraitMetrics.regular.keyboardRow(caps: placement.frame.height - 4)
+        return KeyRow(metrics: barMetrics,
+                      keys: placement.includeArrows ? .fullAux : .compactAux,
+                      latched: $latched,
+                      locked: $locked,
+                      keyboardShown: keyboardShown,
+                      send: { client.sendFromKeyRow($0) },
+                      toggleKeyboard: {
+                          if chrome != .shown { fullScreenKeyboardTouched = true }
+                          overlay.setKeyboard(shown: false)
+                      },
+                      showSpotlight: false)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .frame(width: placement.frame.width, height: placement.frame.height)
+            .background(Palette.bar.opacity(0.94), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+            .padding(.leading, placement.frame.minX)
+            .padding(.top, placement.frame.minY)
+            .frame(width: screenSize.width, height: screenSize.height, alignment: .topLeading)
+    }
+
+    /// Sill Custom: draggable translucent keyboard button in full screen (or compact dismiss chip for floating keyboards).
+    private func floatingKeyboardControl(size: CGSize, insets: FullScreenPolicy.Insets, dismissMode: Bool,
+                                         keyboardLocalFrame: CGRect?) -> some View {
+        let baseCenter = CustomLayoutPolicy.clampedButtonCenter(
+            xRatio: fsButtonXRatio,
+            yRatio: fsButtonYRatio,
+            in: size,
+            safeLeading: insets.left,
+            safeTrailing: insets.right,
+            safeTop: insets.top,
+            safeBottom: insets.bottom)
+        let effectiveBase = dismissMode
+            ? CustomLayoutPolicy.avoidingKeyboard(center: baseCenter,
+                                                  keyboardLocalFrame: keyboardLocalFrame,
+                                                  in: size,
+                                                  safeLeading: insets.left,
+                                                  safeTrailing: insets.right,
+                                                  safeTop: insets.top,
+                                                  safeBottom: insets.bottom)
+            : baseCenter
+        let rawCenter = CGPoint(x: effectiveBase.x + fsButtonDragOffset.width,
+                                y: effectiveBase.y + fsButtonDragOffset.height)
+        let currentRatios = CustomLayoutPolicy.ratios(for: rawCenter, in: size)
+        let displayCenter = CustomLayoutPolicy.clampedButtonCenter(
+            xRatio: currentRatios.x,
+            yRatio: currentRatios.y,
+            in: size,
+            safeLeading: insets.left,
+            safeTrailing: insets.right,
+            safeTop: insets.top,
+            safeBottom: insets.bottom)
+        let btnSize = CustomLayoutPolicy.buttonSize
+        let originX = max(0, (displayCenter.x - btnSize / 2).rounded())
+        let originY = max(0, (displayCenter.y - btnSize / 2).rounded())
+        let symbol = dismissMode ? "keyboard.chevron.compact.down" : "keyboard"
+        let label = dismissMode ? "Hide the keyboard" : "Show the keyboard"
+        return Image(systemName: symbol)
+            .font(.system(size: 19, weight: .medium))
+            .foregroundStyle(dismissMode ? Palette.accent : Palette.text)
+            .frame(width: btnSize, height: btnSize)
+            .background(Palette.bar.opacity(0.78), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+            .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .onTapGesture {
+                if chrome != .shown { fullScreenKeyboardTouched = true }
+                overlay.setKeyboard(shown: !dismissMode)
+            }
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 8, coordinateSpace: .named(TourSpace.name))
+                    .updating($fsButtonDragOffset) { value, state, _ in
+                        state = value.translation
+                    }
+                    .onEnded { value in
+                        guard !dismissMode else { return }
+                        let endRaw = CGPoint(x: baseCenter.x + value.translation.width, y: baseCenter.y + value.translation.height)
+                        let endRatios = CustomLayoutPolicy.ratios(for: endRaw, in: size)
+                        let clamped = CustomLayoutPolicy.clampedButtonCenter(
+                            xRatio: endRatios.x,
+                            yRatio: endRatios.y,
+                            in: size,
+                            safeLeading: insets.left,
+                            safeTrailing: insets.right,
+                            safeTop: insets.top,
+                            safeBottom: insets.bottom)
+                        let saved = CustomLayoutPolicy.ratios(for: clamped, in: size)
+                        fsButtonXRatio = saved.x
+                        fsButtonYRatio = saved.y
+                    }
+            )
+            .accessibilityElement()
+            .accessibilityLabel(label)
+            .accessibilityHint("Tap to toggle the software keyboard, or drag to reposition.")
+            .accessibilityAddTraits(.isButton)
+            .padding(.leading, originX)
+            .padding(.top, originY)
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
     }
 
     /// The stream panel's shape: rounded inside its margin, square while full screen.
@@ -1977,18 +2224,19 @@ struct StreamScreen: View {
     /// the bar, by construction (Noah, 2026-11-12: "no bezel gets rendered above or below the controls until
     /// they are fully summoned").
     @ViewBuilder
-    private func contentArea(screen: CGSize, hidden: Bool, room: CGRect, preview: Bool) -> some View {
+    private func contentArea(screen: CGSize, hidden: Bool, room: CGRect, preview: Bool, auxKeyBarShown: Bool = false) -> some View {
         if preview {
             Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            liveContentArea(screen: screen, hidden: hidden, room: room)
+            liveContentArea(screen: screen, hidden: hidden, room: room, auxKeyBarShown: auxKeyBarShown)
         }
     }
 
-    private func liveContentArea(screen: CGSize, hidden: Bool, room: CGRect) -> some View {
-        // A layout on its side has no key row, so nothing typed or clicked in it carries what the portrait
-        // row latched or locked (ModifierLock.carried, #268).
-        let keys = ModifierLock.keyRowOnScreen(upright: false, controlsHidden: hidden, rowDisplaced: false)
+    private func liveContentArea(screen: CGSize, hidden: Bool, room: CGRect, auxKeyBarShown: Bool = false) -> some View {
+        // A layout on its side has no key row unless Sill Custom's auxiliary key bar is visible over the keyboard.
+        let upstreamKeys = ModifierLock.keyRowOnScreen(upright: false, controlsHidden: hidden, rowDisplaced: false)
+        let keys = CustomLayoutPolicy.effectiveKeyRowOnScreen(upstreamKeyRowOnScreen: upstreamKeys,
+                                                              auxKeyBarShown: auxKeyBarShown)
         return ZStack(alignment: .topLeading) {
             Color.black
 

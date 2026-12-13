@@ -4,6 +4,9 @@ import UIKit.UIGestureRecognizerSubclass
 import GameController
 import StreamProtocol
 
+// Modified for Sill Custom (unofficial fork of Saffsanity/sill, Apache 2.0):
+// Exposed `windowFrame` on KeyboardFrameMonitor converted into the active window coordinate space.
+
 /// What the stream's surfaces need of the client for an Apple Pencil (`StreamClient.penLink`).
 struct PenLink {
     /// Whether a stroke that begins now goes to the Mac as a pen's (kind 45): the switch, and the Mac.
@@ -2118,6 +2121,8 @@ final class HardwareKeyboardMonitor: ObservableObject {
 final class KeyboardFrameMonitor: ObservableObject {
     static let shared = KeyboardFrameMonitor()
     @Published private(set) var frame: CGRect? = nil
+    /// Sill Custom: keyboard frame converted into the stream window's coordinate space (Stage Manager / Split View safe).
+    @Published private(set) var windowFrame: CGRect? = nil
     /// The keyboard as Sill last read it (a look or a reload's report), until the keyboard goes.
     @Published private(set) var read: CGRect? = nil
     /// No reading yet and one on its way (a reload, after a show where looks tell nothing): from the change
@@ -2492,8 +2497,13 @@ final class KeyboardFrameMonitor: ObservableObject {
             }
         }
         let wasUp = frame != nil
+        let nowInWindow: CGRect? = now.map { rect in
+            if let window = holder?.window { return window.convert(rect, from: nil) }
+            return rect
+        }
         let update = {
             if now != self.frame { self.frame = now }
+            if nowInWindow != self.windowFrame { self.windowFrame = nowInWindow }
             if !hiding {
                 let did = note.name == UIResponder.keyboardDidShowNotification || note.name == UIResponder.keyboardDidChangeFrameNotification
                 let kind: DuoPosture.KeyboardChange = duration > 0 ? (did ? .animated : .animating(duration)) : .other

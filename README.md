@@ -1,3 +1,13 @@
+# Sill Custom (Unofficial Fork of Sill)
+
+> **Unofficial custom fork** of [Saffsanity/sill](https://github.com/Saffsanity/sill) under the Apache License 2.0.
+> Changes in this fork (iPadOS client only):
+> - Resizable iPad portrait trackpad height via a centered drag handle between the streamed picture and controls (double-tap to reset, persisted across sessions, sensitivity preserved via `verticalSpan`, viewport update sent once on release).
+> - Full-screen draggable floating keyboard toggle button and unified auxiliary key bar above docked software keyboards (portrait & landscape full screen, plus portrait shrunk-trackpad keyboard overlap).
+> - Separate display name (`Sill Custom`), bundle identifier (`io.github.nz4866m2u3476a2h.sillcustom`), and URL scheme (`sillcustom`) for side-by-side coexistence with the official App Store app, plus a GitHub Actions workflow (`build-unsigned-ipa.yml`) to produce an unsigned `.ipa`.
+
+---
+
 # Sill
 
 Any window from your Mac, on your iPhone and iPad.

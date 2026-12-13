@@ -192,14 +192,24 @@ extension EnvironmentValues {
 /// a second swipe (`defersSystemGestures`, UIKit's preferredScreenEdgesDeferringSystemGestures), so the first is
 /// Sill's swipe in; asked for only then. The status bar's preference in a background, as `duoStatusBar` puts
 /// its own, so that hiding and showing it never rebuilds the screen's views.
+// Modified for Sill Custom (unofficial fork of Saffsanity/sill, Apache 2.0):
+// Extended FullScreenSystem to optionally defer bottom system gestures when portrait trackpad is shrunk.
 struct FullScreenSystem: ViewModifier {
     let hidden: Bool
+    var deferBottom: Bool = false
+
+    private var deferredEdges: Edge.Set {
+        var edges: Edge.Set = []
+        if hidden { edges.insert(.leading) }
+        if deferBottom { edges.insert(.bottom) }
+        return edges
+    }
 
     func body(content: Content) -> some View {
         content
             .background { if hidden { Color.clear.statusBarHidden(true) } }
             .persistentSystemOverlays(hidden ? .hidden : .automatic)
-            .defersSystemGestures(on: hidden ? .leading : [])
+            .defersSystemGestures(on: deferredEdges)
     }
 }
 
